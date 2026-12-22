@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PasLab</string>
+    <string name="action_open_gallery">Pilih dari Galeri</string>
+    <string name="action_take_photo">Ambil Foto</string>
+    <string name="action_save">Simpan</string>
+    <string name="action_share">Bagikan</string>
+    <string name="action_close_photo">Tutup foto</string>
+    <string name="action_change_theme">Ganti tema tampilan</string>
+    <string name="action_compare">Bandingkan</string>
+    <string name="action_guide">Panduan</string>
+    <string name="nav_resize">Ukuran</string>
+    <string name="nav_background">Latar</string>
+    <string name="nav_file_size">File</string>
+</resources>
