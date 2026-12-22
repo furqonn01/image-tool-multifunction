@@ -2,13 +2,13 @@ package id.paslab.editor.data
 
 import android.content.ContentValues
 import android.content.Context
-import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import id.paslab.editor.engine.OutputFormat
+import id.paslab.editor.security.SecurityGuardrails
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -17,21 +17,53 @@ import java.util.Date
 import java.util.Locale
 
 data class SavedPhotoResult(
-    val mediaStoreUri: Uri,
+    val mediaStoreUri: Uri?,
     val shareUri: Uri,
     val fileName: String,
     val sizeBytes: Long,
-    val mimeType: String
+    val mimeType: String,
+    val requiresDocumentSave: Boolean = false
 )
 
 object PhotoStorageRepository {
+    private const val CAMERA_DIR = "camera"
+    private const val EXPORT_DIR = "exports"
+    private const val STALE_MAX_AGE_MS = 30L * 60L * 1000L // 30 minutes
 
     fun createCameraCaptureUri(context: Context): Uri {
-        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
-        val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
+        val dir = safeSubDir(context, CAMERA_DIR)
+        cleanupDir(dir, maxAgeMs = STALE_MAX_AGE_MS)
+        val file = resolveSafeChild(dir, "capture_${System.currentTimeMillis()}.jpg")
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     }
 
+    /**
+     * Remove stale temporary camera captures and cached share copies to avoid lingering portraits.
+     */
+    fun cleanupTemporaryFiles(context: Context) {
+        val now = System.currentTimeMillis()
+        cleanupDir(safeSubDir(context, CAMERA_DIR), maxAgeMs = STALE_MAX_AGE_MS, now = now)
+        cleanupDir(safeSubDir(context, EXPORT_DIR), maxAgeMs = STALE_MAX_AGE_MS, now = now)
+    }
+
+    /**
+     * Wipe temporary camera capture files once a photo is loaded or closed.
+     */
+    fun purgeCameraCaptures(context: Context) {
+        val dir = safeSubDir(context, CAMERA_DIR)
+        dir.listFiles()?.forEach { file ->
+            if (file.isFile && SecurityGuardrails.isPathContainedInDir(dir.canonicalPath, file.canonicalPath)) {
+                file.delete()
+            }
+        }
+    }
+
+    /**
+     * Save exact bytes without re-encoding.
+     * - Android 10+ (API 29+): writes directly to Pictures/PasLab via zero-permission MediaStore.
+     * - Android 8-9 (API 26-28): stages exact bytes in cache/exports and signals MainActivity to
+     *   open zero-permission SAF CreateDocument picker (no WRITE_EXTERNAL_STORAGE required).
+     */
     suspend fun saveExactBytes(
         context: Context,
         bytes: ByteArray,
@@ -41,15 +73,19 @@ object PhotoStorageRepository {
     ): SavedPhotoResult = withContext(Dispatchers.IO) {
         val kb = (bytes.size / 1024).coerceAtLeast(1)
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val safePreset = presetId.lowercase(Locale.US).replace(Regex("[^a-z0-9_]+"), "")
-        val safeBg = bgId.lowercase(Locale.US).replace(Regex("[^a-z0-9_]+"), "")
-        val fileName = "paslab_${safePreset}_${safeBg}_${kb}kb_${stamp}.${format.extension}"
+        val safePreset = SecurityGuardrails.sanitizeFileToken(presetId, fallback = "kustom")
+        val safeBg = SecurityGuardrails.sanitizeFileToken(bgId, fallback = "asli")
+        val safeExt = SecurityGuardrails.sanitizeFileToken(format.extension, fallback = "jpg")
+        val fileName = "paslab_${safePreset}_${safeBg}_${kb}kb_${stamp}.${safeExt}"
 
-        // Write exact bytes to cache/exports for instant FileProvider sharing.
-        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-        exportDir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }
-            ?.drop(8)?.forEach { it.delete() }
-        val shareFile = File(exportDir, fileName)
+        val exportDir = safeSubDir(context, EXPORT_DIR)
+        exportDir.listFiles()
+            ?.filter { it.isFile }
+            ?.sortedByDescending { it.lastModified() }
+            ?.drop(4)
+            ?.forEach { it.delete() }
+
+        val shareFile = resolveSafeChild(exportDir, fileName)
         shareFile.writeBytes(bytes)
         val shareUri = FileProvider.getUriForFile(
             context,
@@ -57,19 +93,47 @@ object PhotoStorageRepository {
             shareFile
         )
 
-        val mediaUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            saveViaMediaStoreQ(context, fileName, bytes, format)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val mediaUri = saveViaMediaStoreQ(context, fileName, bytes, format)
+            SavedPhotoResult(
+                mediaStoreUri = mediaUri,
+                shareUri = shareUri,
+                fileName = fileName,
+                sizeBytes = bytes.size.toLong(),
+                mimeType = format.mimeType,
+                requiresDocumentSave = false
+            )
         } else {
-            saveViaLegacyExternal(context, fileName, bytes, format)
+            SavedPhotoResult(
+                mediaStoreUri = null,
+                shareUri = shareUri,
+                fileName = fileName,
+                sizeBytes = bytes.size.toLong(),
+                mimeType = format.mimeType,
+                requiresDocumentSave = true
+            )
         }
+    }
 
-        SavedPhotoResult(
-            mediaStoreUri = mediaUri,
-            shareUri = shareUri,
-            fileName = fileName,
-            sizeBytes = bytes.size.toLong(),
-            mimeType = format.mimeType
-        )
+    /**
+     * Copy exact staged bytes from our private FileProvider URI into a user-selected SAF URI
+     * on Android 8-9 (API 26-28), keeping zero dangerous storage permissions.
+     */
+    suspend fun copyStagedExportToUri(
+        context: Context,
+        stagedShareUri: Uri,
+        targetUri: Uri
+    ) = withContext(Dispatchers.IO) {
+        if (!SecurityGuardrails.isAllowedInputScheme(targetUri.scheme)) {
+            throw SecurityException("Tujuan penyimpanan tidak didukung demi keamanan.")
+        }
+        val resolver = context.contentResolver
+        resolver.openInputStream(stagedShareUri)?.use { input ->
+            resolver.openOutputStream(targetUri)?.use { output ->
+                input.copyTo(output)
+                output.flush()
+            } ?: error("Gagal membuka tujuan penyimpanan.")
+        } ?: error("Berkas sementara hasil edit tidak ditemukan.")
     }
 
     private fun saveViaMediaStoreQ(
@@ -106,23 +170,31 @@ object PhotoStorageRepository {
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun saveViaLegacyExternal(
-        context: Context,
-        fileName: String,
-        bytes: ByteArray,
-        format: OutputFormat
-    ): Uri {
-        val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-        val pasLabDir = File(picturesDir, "PasLab").apply { mkdirs() }
-        val target = File(pasLabDir, fileName)
-        target.writeBytes(bytes)
-        MediaScannerConnection.scanFile(
-            context,
-            arrayOf(target.absolutePath),
-            arrayOf(format.mimeType),
-            null
-        )
-        return Uri.fromFile(target)
+    private fun safeSubDir(context: Context, childName: String): File {
+        val base = context.cacheDir.canonicalFile
+        val dir = File(base, childName).apply { mkdirs() }.canonicalFile
+        check(SecurityGuardrails.isPathContainedInDir(base.path, dir.path)) {
+            "Direktori cache tidak valid."
+        }
+        return dir
+    }
+
+    private fun resolveSafeChild(parentDir: File, fileName: String): File {
+        val candidate = File(parentDir, fileName).canonicalFile
+        check(SecurityGuardrails.isPathContainedInDir(parentDir.canonicalPath, candidate.path)) {
+            "Nama berkas melanggar batas direktori aman."
+        }
+        return candidate
+    }
+
+    private fun cleanupDir(dir: File, maxAgeMs: Long, now: Long = System.currentTimeMillis()) {
+        val parentCanonical = dir.canonicalPath
+        dir.listFiles()?.forEach { file ->
+            if (file.isFile && SecurityGuardrails.isPathContainedInDir(parentCanonical, file.canonicalPath)) {
+                if (now - file.lastModified() > maxAgeMs) {
+                    file.delete()
+                }
+            }
+        }
     }
 }

@@ -120,6 +120,7 @@ class EditorViewModel : ViewModel() {
         viewModelScope.launch {
             try {
                 val loaded = AndroidImagePipeline.loadFromUri(appContext, uri, maxDimension = 2048)
+                PhotoStorageRepository.purgeCameraCaptures(appContext)
                 val previousWorking = workingBitmap
                 workingBitmap = loaded.workingBitmap
                 cachedMask = null
@@ -160,7 +161,7 @@ class EditorViewModel : ViewModel() {
         }
     }
 
-    fun closePhoto() {
+    fun closePhoto(context: Context? = null) {
         previewJob?.cancel()
         estimateJob?.cancel()
         segmentJob?.cancel()
@@ -168,9 +169,14 @@ class EditorViewModel : ViewModel() {
         workingBitmap = null
         cachedMask = null
         if (old != null && !old.isRecycled) old.recycle()
+        context?.applicationContext?.let { PhotoStorageRepository.purgeCameraCaptures(it) }
         _uiState.update { state ->
             EditorUiState(themePreference = state.themePreference)
         }
+    }
+
+    fun reportError(message: String) {
+        _uiState.update { it.copy(errorMessage = message) }
     }
 
     fun selectResizePreset(preset: ResizePreset) {

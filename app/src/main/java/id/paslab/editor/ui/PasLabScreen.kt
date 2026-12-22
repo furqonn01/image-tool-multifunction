@@ -142,6 +142,7 @@ fun PasLabScreen(
 
     LaunchedEffect(uiState.lastSaved) {
         val saved = uiState.lastSaved ?: return@LaunchedEffect
+        if (saved.requiresDocumentSave) return@LaunchedEffect
         val sizeText = ResizeCropCalculator.formatByteSize(saved.sizeBytes)
         val result = snackbarHostState.showSnackbar(
             message = "Tersimpan di Pictures/PasLab ($sizeText)",

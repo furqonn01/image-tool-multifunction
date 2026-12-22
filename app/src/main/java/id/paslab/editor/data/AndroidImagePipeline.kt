@@ -19,6 +19,7 @@ import id.paslab.editor.engine.EncodedFrame
 import id.paslab.editor.engine.MatteSettings
 import id.paslab.editor.engine.OutputFormat
 import id.paslab.editor.engine.ResizeCropCalculator
+import id.paslab.editor.security.SecurityGuardrails
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -40,6 +41,10 @@ object AndroidImagePipeline {
         uri: Uri,
         maxDimension: Int = 2048
     ): LoadedPhoto = withContext(Dispatchers.IO) {
+        if (!SecurityGuardrails.isAllowedInputScheme(uri.scheme)) {
+            throw SecurityException("Sumber gambar tidak didukung demi keamanan.")
+        }
+
         val resolver = context.contentResolver
         var displayName = "foto"
         var originalBytes = 0L
@@ -71,8 +76,10 @@ object AndroidImagePipeline {
 
         val rawW = boundsOptions.outWidth
         val rawH = boundsOptions.outHeight
-        if (rawW <= 0 || rawH <= 0) {
-            error("Format gambar tidak didukung atau berkas rusak.")
+
+        when (val check = SecurityGuardrails.validateImageMetadata(rawW, rawH, originalBytes)) {
+            SecurityGuardrails.ValidationResult.Valid -> Unit
+            is SecurityGuardrails.ValidationResult.Invalid -> throw IllegalArgumentException(check.reason)
         }
 
         val orientation = resolver.openInputStream(uri)?.use { stream ->
@@ -91,6 +98,14 @@ object AndroidImagePipeline {
         val decoded = resolver.openInputStream(uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, decodeOptions)
         } ?: error("Gagal mendekode gambar.")
+
+        when (val postCheck = SecurityGuardrails.validateImageMetadata(decoded.width, decoded.height, originalBytes)) {
+            SecurityGuardrails.ValidationResult.Valid -> Unit
+            is SecurityGuardrails.ValidationResult.Invalid -> {
+                if (!decoded.isRecycled) decoded.recycle()
+                throw IllegalArgumentException(postCheck.reason)
+            }
+        }
 
         val oriented = applyExifOrientation(decoded, orientation)
         val working = downscaleLongestEdge(oriented, maxDimension)
@@ -240,6 +255,7 @@ object AndroidImagePipeline {
             }
         }
 
+        // Re-encoding fresh pixel buffers naturally strips EXIF/GPS/camera metadata.
         encodeSource.compress(compressFormat, clampedQuality, outputStream)
         val bytes = outputStream.toByteArray()
 
@@ -263,7 +279,6 @@ object AndroidImagePipeline {
     private fun calculateInSampleSize(width: Int, height: Int, maxDimension: Int): Int {
         var sample = 1
         val longest = max(width, height)
-        // Allow slightly larger decode than target so downscale stays crisp.
         while (longest / (sample * 2) >= maxDimension) {
             sample *= 2
         }
