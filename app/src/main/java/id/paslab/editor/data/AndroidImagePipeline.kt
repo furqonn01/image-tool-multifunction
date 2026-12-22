@@ -5,12 +5,14 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import androidx.annotation.RequiresApi
 import androidx.exifinterface.media.ExifInterface
 import id.paslab.editor.engine.AlphaMatteCompositor
 import id.paslab.editor.engine.BackgroundSelection
@@ -23,6 +25,8 @@ import id.paslab.editor.security.SecurityGuardrails
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -35,6 +39,8 @@ data class LoadedPhoto(
 )
 
 object AndroidImagePipeline {
+    private const val INBOX_DIR = "inbox"
+    private const val COPY_BUFFER_BYTES = 16 * 1024
 
     suspend fun loadFromUri(
         context: Context,
@@ -46,89 +52,206 @@ object AndroidImagePipeline {
         }
 
         val resolver = context.contentResolver
-        var displayName = "foto"
-        var originalBytes = 0L
-
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-            ?.use { cursor ->
+        val displayName = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                        displayName = cursor.getString(nameIdx)
-                    }
-                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                        originalBytes = cursor.getLong(sizeIdx)
-                    }
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull().orEmpty().ifBlank { "foto" }
+
+        val tempFile = createSafeTempInboxFile(context)
+        try {
+            val copiedBytes = copyUriStreamToFile(resolver, uri, tempFile)
+            if (copiedBytes <= 0L) {
+                throw IllegalArgumentException("Berkas foto kosong. Silakan ambil foto atau pilih gambar lain.")
+            }
+
+            val orientation = runCatching {
+                ExifInterface(tempFile.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+            val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(tempFile.absolutePath, boundsOptions)
+
+            val rawW = boundsOptions.outWidth
+            val rawH = boundsOptions.outHeight
+
+            var usedImageDecoder = false
+            var outOriginalW = rawW
+            var outOriginalH = rawH
+
+            val decoded: Bitmap = if (rawW > 0 && rawH > 0) {
+                when (val check = SecurityGuardrails.validateImageMetadata(rawW, rawH, copiedBytes)) {
+                    SecurityGuardrails.ValidationResult.Valid -> Unit
+                    is SecurityGuardrails.ValidationResult.Invalid -> throw IllegalArgumentException(check.reason)
+                }
+
+                val sampleSize = calculateInSampleSize(rawW, rawH, maxDimension)
+                val decodeOptions = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val fromFactory = BitmapFactory.decodeFile(tempFile.absolutePath, decodeOptions)
+                if (fromFactory != null) {
+                    fromFactory
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    usedImageDecoder = true
+                    val result = decodeWithImageDecoder(tempFile, copiedBytes, maxDimension)
+                    outOriginalW = result.second.first
+                    outOriginalH = result.second.second
+                    result.first
+                } else {
+                    error("Format gambar tidak didukung atau berkas rusak.")
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                usedImageDecoder = true
+                val result = decodeWithImageDecoder(tempFile, copiedBytes, maxDimension)
+                outOriginalW = result.second.first
+                outOriginalH = result.second.second
+                result.first
+            } else {
+                throw IllegalArgumentException("Format gambar tidak didukung atau berkas rusak.")
+            }
+
+            when (val postCheck = SecurityGuardrails.validateImageMetadata(decoded.width, decoded.height, copiedBytes)) {
+                SecurityGuardrails.ValidationResult.Valid -> Unit
+                is SecurityGuardrails.ValidationResult.Invalid -> {
+                    if (!decoded.isRecycled) decoded.recycle()
+                    throw IllegalArgumentException(postCheck.reason)
                 }
             }
 
-        if (originalBytes <= 0L) {
-            resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
-                if (afd.length > 0L) originalBytes = afd.length
+            val oriented = if (usedImageDecoder) {
+                // ImageDecoder already applies EXIF orientation automatically.
+                decoded
+            } else {
+                applyExifOrientation(decoded, orientation)
             }
-        }
+            val scaled = downscaleLongestEdge(oriented, maxDimension)
+            val working = ensureSoftwareArgb8888(scaled)
 
-        val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, boundsOptions)
-        } ?: error("Tidak dapat membaca berkas foto yang dipilih.")
+            if (oriented !== decoded && oriented !== working && oriented !== scaled && !oriented.isRecycled) {
+                oriented.recycle()
+            }
+            if (scaled !== decoded && scaled !== oriented && scaled !== working && !scaled.isRecycled) {
+                scaled.recycle()
+            }
+            if (decoded !== working && decoded !== oriented && decoded !== scaled && !decoded.isRecycled) {
+                decoded.recycle()
+            }
 
-        val rawW = boundsOptions.outWidth
-        val rawH = boundsOptions.outHeight
+            val isRotated90 = !usedImageDecoder && (
+                orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                    orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+                    orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+                    orientation == ExifInterface.ORIENTATION_TRANSVERSE
+                )
 
-        when (val check = SecurityGuardrails.validateImageMetadata(rawW, rawH, originalBytes)) {
-            SecurityGuardrails.ValidationResult.Valid -> Unit
-            is SecurityGuardrails.ValidationResult.Invalid -> throw IllegalArgumentException(check.reason)
-        }
-
-        val orientation = resolver.openInputStream(uri)?.use { stream ->
-            ExifInterface(stream).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL
+            LoadedPhoto(
+                workingBitmap = working,
+                originalWidth = if (isRotated90) outOriginalH else outOriginalW,
+                originalHeight = if (isRotated90) outOriginalW else outOriginalH,
+                originalBytes = copiedBytes,
+                displayName = displayName
             )
-        } ?: ExifInterface.ORIENTATION_NORMAL
-
-        val sampleSize = calculateInSampleSize(rawW, rawH, maxDimension)
-        val decodeOptions = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+        } finally {
+            runCatching { tempFile.delete() }
         }
+    }
 
-        val decoded = resolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOptions)
-        } ?: error("Gagal mendekode gambar.")
+    private fun copyUriStreamToFile(
+        resolver: android.content.ContentResolver,
+        uri: Uri,
+        destination: File
+    ): Long {
+        val stream = runCatching { resolver.openInputStream(uri) }.getOrNull()
+            ?: runCatching {
+                resolver.openTypedAssetFileDescriptor(uri, "image/*", null)?.createInputStream()
+            }.getOrNull()
+            ?: error("Tidak dapat membaca berkas foto yang dipilih. Periksa izin foto atau pilih berkas lain.")
 
-        when (val postCheck = SecurityGuardrails.validateImageMetadata(decoded.width, decoded.height, originalBytes)) {
-            SecurityGuardrails.ValidationResult.Valid -> Unit
-            is SecurityGuardrails.ValidationResult.Invalid -> {
-                if (!decoded.isRecycled) decoded.recycle()
-                throw IllegalArgumentException(postCheck.reason)
+        var totalBytes = 0L
+        val buffer = ByteArray(COPY_BUFFER_BYTES)
+        stream.use { input ->
+            FileOutputStream(destination).use { output ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    totalBytes += read
+                    if (totalBytes > SecurityGuardrails.MAX_INPUT_FILE_BYTES) {
+                        throw IllegalArgumentException("Ukuran berkas gambar melebihi batas aman 50 MB.")
+                    }
+                    output.write(buffer, 0, read)
+                }
+                output.flush()
             }
         }
+        return totalBytes
+    }
 
-        val oriented = applyExifOrientation(decoded, orientation)
-        val working = downscaleLongestEdge(oriented, maxDimension)
-
-        if (oriented !== decoded && oriented !== working) {
-            oriented.recycle()
+    private fun createSafeTempInboxFile(context: Context): File {
+        val base = context.cacheDir.canonicalFile
+        val inboxDir = File(base, INBOX_DIR).apply { mkdirs() }.canonicalFile
+        check(SecurityGuardrails.isPathContainedInDir(base.path, inboxDir.path)) {
+            "Direktori sementara tidak valid."
         }
-        if (decoded !== working && !decoded.isRecycled) {
-            decoded.recycle()
+        val candidate = File(inboxDir, "decode_${System.nanoTime()}.tmp").canonicalFile
+        check(SecurityGuardrails.isPathContainedInDir(inboxDir.path, candidate.path)) {
+            "Nama berkas sementara melanggar batas direktori aman."
         }
+        return candidate
+    }
 
-        val isRotated90 = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
-            orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
-            orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
-            orientation == ExifInterface.ORIENTATION_TRANSVERSE
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun decodeWithImageDecoder(
+        file: File,
+        fileBytes: Long,
+        maxDimension: Int
+    ): Pair<Bitmap, Pair<Int, Int>> {
+        var headerWidth = 0
+        var headerHeight = 0
+        val source = ImageDecoder.createSource(file)
+        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.isMutableRequired = true
+            headerWidth = info.size.width
+            headerHeight = info.size.height
 
-        LoadedPhoto(
-            workingBitmap = working,
-            originalWidth = if (isRotated90) rawH else rawW,
-            originalHeight = if (isRotated90) rawW else rawH,
-            originalBytes = originalBytes,
-            displayName = displayName
-        )
+            when (val check = SecurityGuardrails.validateImageMetadata(headerWidth, headerHeight, fileBytes)) {
+                SecurityGuardrails.ValidationResult.Valid -> Unit
+                is SecurityGuardrails.ValidationResult.Invalid -> throw IllegalArgumentException(check.reason)
+            }
+
+            val longest = max(headerWidth, headerHeight)
+            if (longest > maxDimension) {
+                val ratio = maxDimension.toFloat() / longest.toFloat()
+                decoder.setTargetSize(
+                    max(1, (headerWidth * ratio).roundToInt()),
+                    max(1, (headerHeight * ratio).roundToInt())
+                )
+            }
+        }
+        val finalW = if (headerWidth > 0) headerWidth else bitmap.width
+        val finalH = if (headerHeight > 0) headerHeight else bitmap.height
+        return bitmap to (finalW to finalH)
+    }
+
+    private fun ensureSoftwareArgb8888(bitmap: Bitmap): Bitmap {
+        val needsCopy = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            bitmap.config != Bitmap.Config.ARGB_8888 || bitmap.config == Bitmap.Config.HARDWARE
+        } else {
+            bitmap.config != Bitmap.Config.ARGB_8888
+        }
+        if (!needsCopy) return bitmap
+        return bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            ?: error("Gagal menyiapkan gambar untuk diedit.")
     }
 
     fun cropAndResize(

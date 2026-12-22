@@ -93,6 +93,7 @@ fun PasLabScreen(
     targetSize: PixelSize,
     onPickGallery: () -> Unit,
     onTakePhoto: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     onSavePhoto: () -> Unit,
     onShareSaved: (SavedPhotoResult) -> Unit,
     onClosePhoto: () -> Unit,
@@ -131,12 +132,16 @@ fun PasLabScreen(
         onClosePhoto()
     }
 
-    LaunchedEffect(uiState.errorMessage) {
+    LaunchedEffect(uiState.errorMessage, uiState.errorRequiresSettings) {
         val message = uiState.errorMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(
+        val result = snackbarHostState.showSnackbar(
             message = message,
+            actionLabel = if (uiState.errorRequiresSettings) "Pengaturan" else null,
             duration = SnackbarDuration.Long
         )
+        if (result == SnackbarResult.ActionPerformed && uiState.errorRequiresSettings) {
+            onOpenAppSettings()
+        }
         onClearError()
     }
 

@@ -71,6 +71,7 @@ data class EditorUiState(
     val isSaving: Boolean = false,
     val lastSaved: SavedPhotoResult? = null,
     val errorMessage: String? = null,
+    val errorRequiresSettings: Boolean = false,
     val themePreference: ThemePreference = ThemePreference.DARK
 )
 
@@ -86,6 +87,7 @@ class EditorViewModel : ViewModel() {
     private var previewJob: Job? = null
     private var estimateJob: Job? = null
     private var segmentJob: Job? = null
+    var pendingCameraUri: Uri? = null
 
     fun cycleThemePreference() {
         _uiState.update { state ->
@@ -121,12 +123,9 @@ class EditorViewModel : ViewModel() {
             try {
                 val loaded = AndroidImagePipeline.loadFromUri(appContext, uri, maxDimension = 2048)
                 PhotoStorageRepository.purgeCameraCaptures(appContext)
-                val previousWorking = workingBitmap
+                // Let GC reclaim any previous workingBitmap safely so in-flight jobs never hit recycled memory.
                 workingBitmap = loaded.workingBitmap
                 cachedMask = null
-                if (previousWorking != null && previousWorking !== loaded.workingBitmap && !previousWorking.isRecycled) {
-                    previousWorking.recycle()
-                }
 
                 _uiState.update { state ->
                     state.copy(
@@ -143,6 +142,7 @@ class EditorViewModel : ViewModel() {
                         isCustomBackgroundActive = false,
                         segmentationError = null,
                         errorMessage = null,
+                        errorRequiresSettings = false,
                         isComparingOriginal = false
                     )
                 }
@@ -154,7 +154,8 @@ class EditorViewModel : ViewModel() {
                 _uiState.update {
                     it.copy(
                         isLoadingPhoto = false,
-                        errorMessage = t.message ?: "Gagal membuka foto dari perangkat."
+                        errorMessage = t.message ?: "Gagal membuka foto dari perangkat.",
+                        errorRequiresSettings = t is SecurityException
                     )
                 }
             }
@@ -165,18 +166,29 @@ class EditorViewModel : ViewModel() {
         previewJob?.cancel()
         estimateJob?.cancel()
         segmentJob?.cancel()
-        val old = workingBitmap
         workingBitmap = null
         cachedMask = null
-        if (old != null && !old.isRecycled) old.recycle()
         context?.applicationContext?.let { PhotoStorageRepository.purgeCameraCaptures(it) }
         _uiState.update { state ->
             EditorUiState(themePreference = state.themePreference)
         }
     }
 
-    fun reportError(message: String) {
-        _uiState.update { it.copy(errorMessage = message) }
+    fun reportError(message: String, requiresSettings: Boolean = false) {
+        _uiState.update {
+            it.copy(
+                errorMessage = message,
+                errorRequiresSettings = requiresSettings
+            )
+        }
+    }
+
+    fun markSafExportCompleted(saved: SavedPhotoResult) {
+        _uiState.update {
+            it.copy(
+                lastSaved = saved.copy(requiresDocumentSave = false)
+            )
+        }
     }
 
     fun selectResizePreset(preset: ResizePreset) {
@@ -397,7 +409,7 @@ class EditorViewModel : ViewModel() {
     }
 
     fun clearError() {
-        _uiState.update { it.copy(errorMessage = null) }
+        _uiState.update { it.copy(errorMessage = null, errorRequiresSettings = false) }
     }
 
     fun clearLastSaved() {
@@ -514,47 +526,58 @@ class EditorViewModel : ViewModel() {
         val source = workingBitmap ?: return
         previewJob?.cancel()
         previewJob = viewModelScope.launch {
-            if (!immediate) delay(100L)
-            val state = _uiState.value
-            val targetSize = resolveTargetSize(state)
-            val previewSize = scaleDownForPreview(targetSize, maxEdge = 1080)
-            val mask = cachedMask
+            try {
+                if (!immediate) delay(100L)
+                val state = _uiState.value
+                val targetSize = resolveTargetSize(state)
+                val previewSize = scaleDownForPreview(targetSize, maxEdge = 1080)
+                val mask = cachedMask
 
-            val (previewBmp, originalCropBmp) = withContext(Dispatchers.Default) {
-                val origCrop = AndroidImagePipeline.cropAndResize(
-                    source = source,
-                    targetWidth = previewSize.width,
-                    targetHeight = previewSize.height,
-                    transform = state.cropTransform
-                )
-                val finalPreview = if (state.backgroundSelection !is BackgroundSelection.Original && mask != null) {
-                    val matted = AndroidImagePipeline.applyBackgroundMatte(
+                val (previewBmp, originalCropBmp) = withContext(Dispatchers.Default) {
+                    val origCrop = AndroidImagePipeline.cropAndResize(
                         source = source,
-                        rawMask = mask,
-                        background = state.backgroundSelection,
-                        matte = state.matteSettings
-                    )
-                    val cropped = AndroidImagePipeline.cropAndResize(
-                        source = matted,
                         targetWidth = previewSize.width,
                         targetHeight = previewSize.height,
                         transform = state.cropTransform
                     )
-                    if (matted !== source && !matted.isRecycled) matted.recycle()
-                    cropped
-                } else {
-                    origCrop
+                    val finalPreview = if (state.backgroundSelection !is BackgroundSelection.Original && mask != null) {
+                        val matted = AndroidImagePipeline.applyBackgroundMatte(
+                            source = source,
+                            rawMask = mask,
+                            background = state.backgroundSelection,
+                            matte = state.matteSettings
+                        )
+                        val cropped = AndroidImagePipeline.cropAndResize(
+                            source = matted,
+                            targetWidth = previewSize.width,
+                            targetHeight = previewSize.height,
+                            transform = state.cropTransform
+                        )
+                        if (matted !== source && !matted.isRecycled) matted.recycle()
+                        cropped
+                    } else {
+                        origCrop
+                    }
+                    finalPreview to origCrop
                 }
-                finalPreview to origCrop
-            }
 
-            _uiState.update {
-                it.copy(
-                    previewBitmap = previewBmp,
-                    originalCroppedBitmap = originalCropBmp
-                )
+                _uiState.update {
+                    it.copy(
+                        previewBitmap = previewBmp,
+                        originalCroppedBitmap = originalCropBmp
+                    )
+                }
+                scheduleEstimateOnly(immediate = immediate)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isEstimating = false,
+                        errorMessage = t.message ?: "Gagal memperbarui pratinjau foto."
+                    )
+                }
             }
-            scheduleEstimateOnly(immediate = immediate)
         }
     }
 
@@ -563,46 +586,57 @@ class EditorViewModel : ViewModel() {
         estimateJob?.cancel()
         _uiState.update { it.copy(isEstimating = true) }
         estimateJob = viewModelScope.launch {
-            if (!immediate) delay(220L)
-            val state = _uiState.value
-            val targetSize = resolveTargetSize(state)
-            val mask = cachedMask
+            try {
+                if (!immediate) delay(220L)
+                val state = _uiState.value
+                val targetSize = resolveTargetSize(state)
+                val mask = cachedMask
 
-            val opt = withContext(Dispatchers.Default) {
-                val mattedSource = if (state.backgroundSelection !is BackgroundSelection.Original && mask != null) {
-                    AndroidImagePipeline.applyBackgroundMatte(
-                        source = source,
-                        rawMask = mask,
-                        background = state.backgroundSelection,
-                        matte = state.matteSettings
+                val opt = withContext(Dispatchers.Default) {
+                    val mattedSource = if (state.backgroundSelection !is BackgroundSelection.Original && mask != null) {
+                        AndroidImagePipeline.applyBackgroundMatte(
+                            source = source,
+                            rawMask = mask,
+                            background = state.backgroundSelection,
+                            matte = state.matteSettings
+                        )
+                    } else {
+                        source
+                    }
+                    val cropped = AndroidImagePipeline.cropAndResize(
+                        source = mattedSource,
+                        targetWidth = targetSize.width,
+                        targetHeight = targetSize.height,
+                        transform = state.cropTransform
                     )
-                } else {
-                    source
+                    val result = FileSizeOptimizer.optimize(state.sizeControl) { scale, fmt, q ->
+                        AndroidImagePipeline.encodeBitmap(cropped, scale, fmt, q)
+                    }
+                    if (cropped !== mattedSource && !cropped.isRecycled) cropped.recycle()
+                    if (mattedSource !== source && !mattedSource.isRecycled) mattedSource.recycle()
+                    result
                 }
-                val cropped = AndroidImagePipeline.cropAndResize(
-                    source = mattedSource,
-                    targetWidth = targetSize.width,
-                    targetHeight = targetSize.height,
-                    transform = state.cropTransform
-                )
-                val result = FileSizeOptimizer.optimize(state.sizeControl) { scale, fmt, q ->
-                    AndroidImagePipeline.encodeBitmap(cropped, scale, fmt, q)
-                }
-                if (cropped !== mattedSource && !cropped.isRecycled) cropped.recycle()
-                if (mattedSource !== source && !mattedSource.isRecycled) mattedSource.recycle()
-                result
-            }
 
-            _uiState.update {
-                it.copy(
-                    isEstimating = false,
-                    estimatedBytes = opt.frame.bytes.size.toLong(),
-                    estimatedQuality = opt.frame.qualityUsed,
-                    estimatedWidth = opt.frame.width,
-                    estimatedHeight = opt.frame.height,
-                    estimatedScaleFactor = opt.frame.scaleFactor,
-                    targetMet = opt.targetMet
-                )
+                _uiState.update {
+                    it.copy(
+                        isEstimating = false,
+                        estimatedBytes = opt.frame.bytes.size.toLong(),
+                        estimatedQuality = opt.frame.qualityUsed,
+                        estimatedWidth = opt.frame.width,
+                        estimatedHeight = opt.frame.height,
+                        estimatedScaleFactor = opt.frame.scaleFactor,
+                        targetMet = opt.targetMet
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isEstimating = false,
+                        errorMessage = t.message ?: "Gagal menghitung perkiraan ukuran file."
+                    )
+                }
             }
         }
     }
@@ -633,9 +667,8 @@ class EditorViewModel : ViewModel() {
         estimateJob?.cancel()
         segmentJob?.cancel()
         segmentationEngine.close()
-        val old = workingBitmap
         workingBitmap = null
-        if (old != null && !old.isRecycled) old.recycle()
+        pendingCameraUri = null
         super.onCleared()
     }
 }

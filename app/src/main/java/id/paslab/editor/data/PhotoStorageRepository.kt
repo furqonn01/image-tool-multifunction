@@ -28,22 +28,45 @@ data class SavedPhotoResult(
 object PhotoStorageRepository {
     private const val CAMERA_DIR = "camera"
     private const val EXPORT_DIR = "exports"
+    private const val INBOX_DIR = "inbox"
     private const val STALE_MAX_AGE_MS = 30L * 60L * 1000L // 30 minutes
 
     fun createCameraCaptureUri(context: Context): Uri {
         val dir = safeSubDir(context, CAMERA_DIR)
         cleanupDir(dir, maxAgeMs = STALE_MAX_AGE_MS)
         val file = resolveSafeChild(dir, "capture_${System.currentTimeMillis()}.jpg")
+        // Pre-create file so strict OEM camera apps can reliably open it for writing.
+        if (!file.exists()) {
+            file.createNewFile()
+        }
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     }
 
     /**
-     * Remove stale temporary camera captures and cached share copies to avoid lingering portraits.
+     * Recover the newest non-empty temporary camera capture if process death cleared saved state.
+     */
+    fun findLatestNonEmptyCameraCaptureUri(context: Context): Uri? {
+        val dir = safeSubDir(context, CAMERA_DIR)
+        val parentCanonical = dir.canonicalPath
+        val latest = dir.listFiles()
+            ?.filter {
+                it.isFile &&
+                    it.length() > 0L &&
+                    SecurityGuardrails.isPathContainedInDir(parentCanonical, it.canonicalPath)
+            }
+            ?.maxByOrNull { it.lastModified() }
+            ?: return null
+        return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", latest)
+    }
+
+    /**
+     * Remove stale temporary camera captures, decode inbox files, and cached share copies.
      */
     fun cleanupTemporaryFiles(context: Context) {
         val now = System.currentTimeMillis()
         cleanupDir(safeSubDir(context, CAMERA_DIR), maxAgeMs = STALE_MAX_AGE_MS, now = now)
         cleanupDir(safeSubDir(context, EXPORT_DIR), maxAgeMs = STALE_MAX_AGE_MS, now = now)
+        cleanupDir(safeSubDir(context, INBOX_DIR), maxAgeMs = STALE_MAX_AGE_MS, now = now)
     }
 
     /**
@@ -51,8 +74,9 @@ object PhotoStorageRepository {
      */
     fun purgeCameraCaptures(context: Context) {
         val dir = safeSubDir(context, CAMERA_DIR)
+        val parentCanonical = dir.canonicalPath
         dir.listFiles()?.forEach { file ->
-            if (file.isFile && SecurityGuardrails.isPathContainedInDir(dir.canonicalPath, file.canonicalPath)) {
+            if (file.isFile && SecurityGuardrails.isPathContainedInDir(parentCanonical, file.canonicalPath)) {
                 file.delete()
             }
         }

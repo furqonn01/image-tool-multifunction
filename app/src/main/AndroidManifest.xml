@@ -6,6 +6,14 @@
         android:name="android.hardware.camera"
         android:required="false" />
 
+    <!-- Version-scoped least-privilege permissions for Camera and Photo/File access -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
     <!-- Explicitly strip permissions pulled in transitively by ML Kit transport runtime -->
     <uses-permission
         android:name="android.permission.INTERNET"

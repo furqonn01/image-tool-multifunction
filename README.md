@@ -36,6 +36,13 @@ Disimpan di `.agents/skills/` (dan terdaftar di Antigravity):
 - [`compose-component-design`](https://github.com/chrisbanes/skills) — Pola API komponen Compose (*modifier placement* & *slot API*).
 - [`compose-state-and-effects`](https://github.com/chrisbanes/skills) — *State hoisting*, `collectAsStateWithLifecycle`, dan manajemen coroutine.
 
+## Perizinan & Keamanan
+
+Lihat [SECURITY.md](SECURITY.md). Aplikasi ini **100% offline** (izin `INTERNET` & `ACCESS_NETWORK_STATE` dihapus paksa dari *merged manifest*) dan hanya menggunakan izin *version-scoped* yang muncul di Pengaturan HP:
+- **Kamera** (`CAMERA`) untuk mengambil foto langsung.
+- **Foto & Video / File & Media** (`READ_MEDIA_IMAGES`, `READ_MEDIA_VISUAL_USER_SELECTED` pada Android 14+, atau `READ_EXTERNAL_STORAGE` pada Android 8–12).
+- Tidak meminta `WRITE_EXTERNAL_STORAGE` maupun `MANAGE_EXTERNAL_STORAGE`.
+
 ## Build & Pengujian
 
 Prasyarat: JDK 17+ dan Android SDK (API 35).

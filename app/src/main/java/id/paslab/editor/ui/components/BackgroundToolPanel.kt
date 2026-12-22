@@ -56,6 +56,7 @@ import id.paslab.editor.engine.BackgroundSelection
 import id.paslab.editor.engine.MatteSettings
 import id.paslab.editor.engine.OutputFormat
 import id.paslab.editor.engine.StudioBackgrounds
+import id.paslab.editor.security.SecurityGuardrails
 import id.paslab.editor.ui.theme.PasLabMonoStyle
 import kotlin.math.roundToInt
 
@@ -433,18 +434,14 @@ private fun CustomColorEditor(
                 onValueChange = { raw ->
                     val filtered = raw.uppercase().filter { it == '#' || it in '0'..'9' || it in 'A'..'F' }.take(7)
                     hexText = if (filtered.startsWith("#")) filtered else "#${filtered.take(6)}"
-                    val clean = hexText.removePrefix("#")
-                    if (clean.length == 6) {
-                        val parsed = clean.toIntOrNull(16)
-                        if (parsed != null) {
-                            val argb = (0xFF shl 24) or parsed
-                            val hsv = FloatArray(3)
-                            AndroidColor.colorToHSV(argb, hsv)
-                            hue = hsv[0]
-                            sat = hsv[1]
-                            value = hsv[2]
-                            onColorChange(argb)
-                        }
+                    val parsedArgb = SecurityGuardrails.parseOpaqueHexColor(hexText)
+                    if (parsedArgb != null) {
+                        val hsv = FloatArray(3)
+                        AndroidColor.colorToHSV(parsedArgb, hsv)
+                        hue = hsv[0]
+                        sat = hsv[1]
+                        value = hsv[2]
+                        onColorChange(parsedArgb)
                     }
                 },
                 label = { Text("Kode Hex") },
@@ -460,7 +457,8 @@ private fun CustomColorEditor(
             value = hue,
             onValueChange = { next ->
                 hue = next
-                val argb = AndroidColor.HSVToColor(floatArrayOf(hue, sat.coerceAtLeast(0.15f), value.coerceAtLeast(0.2f)))
+                if (sat < 0.15f) sat = 0.75f
+                val argb = AndroidColor.HSVToColor(floatArrayOf(hue, sat, value.coerceAtLeast(0.2f)))
                 hexText = String.format("#%06X", argb and 0xFFFFFF)
                 onColorChange(argb)
             },
